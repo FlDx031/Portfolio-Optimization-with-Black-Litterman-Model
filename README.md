@@ -2,7 +2,7 @@
 
 **Aidin ABEDINI, Mohamed HAMICI, Laurent ANFERTE**
 
-Academic project at Université Paris Dauphine–PSL and ENSAE Paris, June 2026. Historical evaluation revised 24 December 2026.
+Academic project at Université Paris Dauphine–PSL and ENSAE Paris.
 
 This study investigates Bayesian portfolio optimization with systematic momentum and macroeconomic views. Can macroeconomic information improve allocation beyond a momentum-only model?
 
