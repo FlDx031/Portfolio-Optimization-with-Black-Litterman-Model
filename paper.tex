@@ -1,0 +1,138 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,booktabs,graphicx}
+\usepackage[hidelinks]{hyperref}
+\title{Bayesian Portfolio Allocation with Black--Litterman:\\
+Do Macroeconomic Views Add Value?}
+\author{Aidin Abedini}
+\date{December 2026}
+\begin{document}
+\maketitle
+\begin{abstract}
+This study investigates the incremental value of macroeconomic information in a Black--Litterman portfolio of five exchange-traded funds. We compare two matched ridge regressions whose views are based on momentum alone or momentum augmented with four point-in-time macroeconomic factors. Each model estimates view uncertainty using chronological validation restricted to realized holding-period labels. Over 141 nonoverlapping monthly holding periods from April 2014 to January 2026, the macro-augmented portfolio earns a net compound annual growth rate of 6.01\%, versus 7.73\% for the momentum-only portfolio, and a Sharpe ratio of 0.40 versus 0.56. The annualized arithmetic mean return difference is $-1.58$ percentage points, with a paired moving-block bootstrap interval of $[-3.13,-0.41]$ percentage points. In this specification and sample, adding macroeconomic variables does not improve portfolio allocation.
+\end{abstract}
+
+\section{Introduction}
+Mean--variance allocation is sensitive to estimates of future asset returns. Black and Litterman \cite{bl} proposed blending a reference return vector with investor views, with the influence of a view depending on its uncertainty. We examine whether systematic macroeconomic information improves this approach beyond a simple momentum feature set.
+
+The comparison is deliberately matched: both ridge models share the universe, prior, covariance estimate, regularization strength, rolling training window, validation method, constraints, rebalancing dates and cost assumptions. Only the information available to the forecast changes. A heuristic momentum Black--Litterman allocation, historical Markowitz allocation, equal-weight benchmark and buy-and-hold SPY provide additional context. This is a historical educational experiment, not an investment recommendation.
+
+\section{Data and chronology}
+The universe comprises SPY (US equities), EFA (developed international equities), EEM (emerging equities), IEF (intermediate US Treasuries), and GLD (gold). We obtain 4,034 complete NYSE sessions of daily adjusted closing prices from Yahoo Finance \cite{prices} for 1 January 2010--15 January 2026. The universe was chosen retrospectively, although all five instruments traded before the price sample.
+
+The macroeconomic predictors are computed from historical vintages published by ALFRED \cite{alfred} on the calendar day before each signal. The earliest VIX vintage dates to 22 November 2010, so we use 181 active monthly macro snapshots beginning with the November 2010 signal. No macro record is requested for the terminal signal, which only establishes the next exit date. Table~\ref{tab:data} defines the four features; each uses the two latest completed consecutive observation months available as of the cutoff (maximum lag of three months). All 724 requested series--date vintage columns passed validation. There is no forward or backward filling of unavailable data.
+
+\begin{table}[htbp]
+\centering
+\caption{Macroeconomic features from ALFRED vintages.}
+\label{tab:data}
+\begin{tabular}{lll}
+\toprule
+Series & Variable & Transformation \\
+\midrule
+GS10 & 10-year Treasury yield & Difference (percentage points) \\
+VIXCLS & Cboe VIX & Difference (index points) \\
+CPIAUCSL & Consumer price index & Relative monthly change \\
+INDPRO & Industrial production & Relative monthly change \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Let $s_t$ be the final trading close of calendar month $t$ and $e_t$ the first trading close of the following month. The information set is frozen at $s_t$, target weights are applied at $e_t$, and assets are held until $e_{t+1}$. The return label is $R_t=P(e_{t+1})/P(e_t)-1$. A label may enter training at a later signal $s_v$ only if $s_t<s_v$ and $e_{t+1}\leq s_v$. This condition applies both to live forecasts and validation replays.
+
+\section{Methodology}
+\subsection{Black--Litterman posterior}
+All inputs are expressed in monthly units. For $N=5$ assets, the covariance estimate uses the last 36 completed month-end returns, with fixed diagonal shrinkage
+\begin{equation}
+ \Sigma_t=0.8\widehat\Sigma_t+0.2\operatorname{diag}(\widehat\Sigma_t)+10^{-10}I.
+\end{equation}
+Let $w_0=\mathbf{1}/N$ denote an equal-weight reference and $\delta=3$ risk aversion. The prior excess-return estimate is $\pi_t=\delta\Sigma_t w_0$. This is a reference-allocation prior, not an estimate of market equilibrium weights.
+
+For absolute views $Q_t$ and diagonal view uncertainty $\Omega_t$, let $A_t=\tau\Sigma_t$, with $\tau=0.05$. The posterior mean and predictive covariance are
+\begin{align}
+ \mu_t&=\pi_t+A_t(A_t+\Omega_t)^{-1}(Q_t-\pi_t),\\
+ \Sigma_{BL,t}&=\Sigma_t+A_t-A_t(A_t+\Omega_t)^{-1}A_t.
+\end{align}
+Larger view uncertainty pulls posterior expected returns toward the prior.
+
+\subsection{Matched systematic views}
+Let $m_{i,t}=p_{i,t-1}/p_{i,t-12}-1$ be each ETF's eleven-month momentum ending one month before the signal, where $p_{i,t}$ denotes the month-end adjusted close. Let $M_t$ be the vector of the four historical macro variables. The two regressions use $X_t=m_t$ and $X_t=(m_t,M_t)$ respectively. Following ridge regression \cite{ridge}, each fit solves
+\begin{equation}
+ \min_{a,B}\sum_{j\in\mathcal{T}_t}\|R_j-a-X_j B\|^2
+       +\alpha\|B\|_F^2,\qquad \alpha=1.
+\end{equation}
+Predictors are standardized within each training window; the intercept is unpenalized. The most recent 60 eligible observations are retained. The final 12 known labels form a chronological validation window. At each validation signal, only earlier feature rows with completed holding-period labels are admitted, and at least 24 eligible training observations are required. The model is then refitted on all known pairs for the current view.
+
+For annual risk-free rate 2\%, use $r_f=(1.02)^{1/12}-1$. The view and its uncertainty are
+\begin{equation}
+ Q_{i,t}=\widehat R_{i,t}-r_f,\qquad
+ \Omega_{ii,t}=\max\left(10^{-8},\frac1{12}
+    \sum_{v\in\mathcal{V}_t}(R_{i,v}-\widehat R_{i,v})^2\right).
+\end{equation}
+Thus macro information can affect the view itself and its measured forecast uncertainty. The heuristic momentum comparator instead sets $Q=\pi+0.005z$ where $z$ is cross-sectionally standardized momentum, with $\Omega=\operatorname{diag}(\tau\Sigma)$.
+
+\subsection{Allocation and performance}
+Both BL models maximize
+\begin{equation}
+ \max_{w\geq 0,\ \mathbf{1}^Tw=1}
+    w^T\mu_t-\frac{\delta}{2}w^T\Sigma_{BL,t}w.
+\end{equation}
+Markowitz uses historical mean excess returns and $\Sigma_t$. Let $w_t^-$ be drifted holdings, $c=0.001$ the transaction cost per dollar traded and $T_t=\|w_t-w_t^-\|_1$. Net return is
+\begin{equation}
+ r_{p,t}^{net}=(1-cT_t)(1+w_t^TR_t)-1.
+\end{equation}
+The first purchase incurs unit turnover; terminal positions are valued, not liquidated. This is a weight-based fee approximation, not an exact share simulation.
+
+We compare annualized compound growth, annualized sample volatility, arithmetic excess-return Sharpe ratios, monthly maximum drawdown and annualized turnover. With $n$ months and net wealth $W_n=\prod_{t=1}^n(1+r_{p,t}^{net})$, CAGR is $W_n^{12/n}-1$, volatility is $\sqrt{12}\,s(r^{net})$, and Sharpe is $12(\overline r^{net}-r_f)/\sigma_{ann}$. For the matched pair, the primary incremental statistic is
+\begin{equation}
+ \Delta=\frac{12}{n}\sum_{t=1}^n
+       (r_{\mathrm{macro},t}^{net}-r_{\mathrm{momentum},t}^{net}).
+\end{equation}
+A paired moving-block bootstrap (12 consecutive months, 2,000 draws, seed 42) gives a descriptive 95\% interval conditional on the fitted historical policies. Model parameters were fixed before this revised historical run.
+
+\section{Empirical results}
+The common evaluation window runs from 1 April 2014 to 2 January 2026, comprising 141 complete holding periods. Table~\ref{tab:metrics} presents actual net results at 10 basis points per dollar traded.
+
+\begin{table}[htbp]
+\centering
+\caption{Historical performance after transaction costs. Drawdown is measured at monthly endpoints; turnover is total absolute traded weight per year.}
+\label{tab:metrics}
+\small
+\begin{tabular}{lrrrrr}
+\toprule
+Portfolio & CAGR & Vol. & Sharpe & Max DD & Turnover \\
+\midrule
+Equal weight & 7.83\% & 10.23\% & 0.60 & $-19.72$\% & 34.78\% \\
+Markowitz & 12.23\% & 13.53\% & 0.78 & $-24.54$\% & 198.19\% \\
+BL Momentum & 9.77\% & 12.72\% & 0.64 & $-20.49$\% & 531.13\% \\
+BL Ridge Momentum & 7.73\% & 10.83\% & 0.56 & $-17.92$\% & 404.56\% \\
+BL Ridge Momentum + Macro & 6.01\% & 11.16\% & 0.40 & $-20.83$\% & 573.47\% \\
+SPY & 13.51\% & 15.41\% & 0.78 & $-23.79$\% & 8.51\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The macro-augmented model underperforms the matched momentum-only model on CAGR, Sharpe and monthly drawdown while trading more frequently in absolute weight terms. The annualized arithmetic net-return increment is $-1.58$ percentage points, with a paired 95\% block interval $[-3.13,-0.41]$. At zero transaction costs, CAGR remains lower (6.62\% versus 8.17\%); at 25 basis points, the difference widens (5.10\% versus 7.08\%). Hence transaction costs aggravate but do not explain the entire gap.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.98\linewidth]{results/performance.png}
+\caption{Growth of 100 units and drawdown for six strategies on the common evaluation window.}
+\label{fig:wealth}
+\end{figure}
+
+\section{Discussion}
+Within this fixed universe and design, the added macro predictors do not improve the Black--Litterman allocation. The result is not a general rejection of macroeconomic information: it pertains to four transformations, one rolling model, a single universe and one realized market path. The historical evaluation is chronological rather than a preregistered prospective trial. Higher returns for SPY reflect a different risk profile and do not establish its superiority for a given investor.
+
+Adjusted closing prices are as downloaded rather than historic price vintages. The dataset does not identify intraday dissemination latency; the previous-day cutoff is conservative. Risk is assessed at monthly endpoints, the risk-free rate is constant, and variable spreads, market impact and taxes are omitted. The bootstrap does not reflect the uncertainty from choosing the universe or model specification. Results may change under different regimes, forecasts or data revisions.
+
+\paragraph{Reproducibility.}
+All historical macro rows were obtained from ALFRED and the price session coverage was checked. The public repository contains the executed notebook, source, aggregate metrics, cost sensitivity and input fingerprints, not raw data. An independent numerical implementation using augmented least squares, enumerated active-set optima and a separate return ledger reproduced the matched allocation objective to within $4.4\times 10^{-12}$ and the net return calculations to numerical precision.
+
+\begin{thebibliography}{9}
+\bibitem{bl} Black, F. and Litterman, R. (1992). Global portfolio optimization. \emph{Financial Analysts Journal}, 48(5), 28--43. \href{https://doi.org/10.2469/faj.v48.n5.28}{doi:10.2469/faj.v48.n5.28}.
+\bibitem{ridge} Hoerl, A. E. and Kennard, R. W. (1970). Ridge regression: biased estimation for nonorthogonal problems. \emph{Technometrics}, 12(1), 55--67. \href{https://doi.org/10.1080/00401706.1970.10488634}{doi:10.1080/00401706.1970.10488634}.
+\bibitem{alfred} Federal Reserve Bank of St. Louis. Archival Federal Reserve Economic Data (ALFRED), historical vintages of GS10, VIXCLS, CPIAUCSL and INDPRO. Original providers: Federal Reserve Board, Cboe and US Bureau of Labor Statistics. \url{https://alfred.stlouisfed.org/}. Retrieved 24 December 2026.
+\bibitem{prices} Yahoo Finance. Historical adjusted closing prices for SPY, EFA, EEM, IEF and GLD. \url{https://finance.yahoo.com/}. Retrieved 24 December 2026.
+\end{thebibliography}
+\end{document}

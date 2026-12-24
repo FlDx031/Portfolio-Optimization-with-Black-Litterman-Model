@@ -37,22 +37,37 @@ def ridge_predict(x, y, latest, alpha=1.0):
     return intercept + ((latest - mean) / scale) @ beta
 
 
-def ridge_views(x, y, latest, rf_monthly, alpha=1.0, min_train=24, validation_months=12):
-    """Past-only rolling-origin errors set Omega; refit on known labels for Q.
-
-    The caller supplies only rows whose holding-period return has already ended.
-    Each validation prediction is fitted before its target, including its scaler.
-    """
+def ridge_validation_predictions(x, y, signals, label_ends, alpha=1.0,
+                                 min_train=24, validation_months=12):
+    """Refit at each historical signal, using only labels then observable."""
     x, y = np.asarray(x), np.asarray(y)
+    signals = np.asarray(signals, dtype="datetime64[ns]")
+    label_ends = np.asarray(label_ends, dtype="datetime64[ns]")
+    if not (len(x) == len(y) == len(signals) == len(label_ends)):
+        raise ValueError("Ridge data and dates must align.")
+    if np.isnat(signals).any() or np.isnat(label_ends).any():
+        raise ValueError("Ridge timestamps must be valid.")
+    if (signals[1:] <= signals[:-1]).any() or (label_ends <= signals).any():
+        raise ValueError("Signals must increase and labels must end after their signals.")
     if len(x) < min_train + validation_months:
         raise ValueError("Ridge needs training + chronological validation history.")
-    errors = []
+    predictions = []
     for split in range(len(x) - validation_months, len(x)):
-        prediction = ridge_predict(x[:split], y[:split], x[split], alpha)
-        errors.append(y[split] - prediction)
-    mse = np.maximum(np.mean(np.square(errors), axis=0), 1e-8)
-    prediction = ridge_predict(x, y, latest, alpha)
-    return prediction - rf_monthly, np.diag(mse)
+        available = (signals < signals[split]) & (label_ends <= signals[split])
+        if available.sum() < min_train:
+            raise ValueError("Insufficient as-of training labels in Ridge validation.")
+        predictions.append(ridge_predict(x[available], y[available], x[split], alpha))
+    return np.asarray(predictions)
+
+
+def ridge_views(x, y, latest, rf_monthly, signals, label_ends, alpha=1.0,
+                min_train=24, validation_months=12):
+    """Validation errors estimate Omega; refit only on labels known at the live signal."""
+    x, y = np.asarray(x), np.asarray(y)
+    predictions = ridge_validation_predictions(x, y, signals, label_ends, alpha,
+                                               min_train, validation_months)
+    mse = np.maximum(np.mean((y[-validation_months:] - predictions) ** 2, axis=0), 1e-8)
+    return ridge_predict(x, y, latest, alpha) - rf_monthly, np.diag(mse)
 
 
 def black_litterman(prior, sigma, views, omega, tau=0.05):
@@ -73,7 +88,7 @@ def optimal_weights(expected_excess, sigma, risk_aversion=3.0):
         initial, jac=lambda w: risk_aversion * sigma @ w - expected_excess,
         bounds=[(0.0, 1.0)] * n, constraints={"type": "eq", "fun": lambda w: w.sum() - 1,
                                             "jac": lambda w: np.ones(n)},
-        method="SLSQP", options={"ftol": 1e-12, "maxiter": 500},
+        method="SLSQP", options={"ftol": 1e-14, "maxiter": 500},
     )
     if not result.success or not np.isfinite(result.x).all():
         raise RuntimeError(f"Optimization failed: {result.message}")

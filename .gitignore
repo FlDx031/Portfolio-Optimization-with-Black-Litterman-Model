@@ -8,7 +8,12 @@ __pycache__/
 .vscode/
 .idea/
 data/cache/
-results/
+results/*
+!results/metrics.csv
+!results/cost_sensitivity.csv
+!results/paired.json
+!results/performance.png
+!results/run.json
 requirements-local.txt
 .DS_Store
 Thumbs.db

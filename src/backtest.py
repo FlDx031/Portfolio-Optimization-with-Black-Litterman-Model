@@ -38,7 +38,7 @@ def run_backtest(prices, assets, benchmark="SPY", macro=None, lookback=36,
                  ridge_window=60, min_train=24, validation_months=12,
                  rf_annual=0.02, risk_aversion=3.0, tau=0.05,
                  momentum_strength=0.005, ridge_alpha=1.0, cost_bps=10.0):
-    """Compare equal weight, historical Markowitz, BL momentum, optionally BL Ridge.
+    """Compare benchmarks, heuristic BL momentum, and matched Ridge-based BL portfolios.
 
     All strategies start/finish together. SPY is buy-and-hold with entry costs.
     Covariance and views are monthly, unannualized. No use of future labels,
@@ -52,7 +52,7 @@ def run_backtest(prices, assets, benchmark="SPY", macro=None, lookback=36,
         raise ValueError("Missing asset or benchmark prices.")
     if lookback < 12 or min_train < 2 or validation_months < 1:
         raise ValueError("Use lookback >= 12, min_train >= 2, validation_months >= 1.")
-    if ridge_window < min_train + validation_months:
+    if ridge_window < min_train + validation_months + 1:
         raise ValueError("ridge_window must cover training and validation.")
     if not (0 <= cost_bps < 1000) or rf_annual <= -1 or min(risk_aversion, tau, ridge_alpha) <= 0:
         raise ValueError("Invalid cost, risk-free rate or model parameters.")
@@ -63,16 +63,26 @@ def run_backtest(prices, assets, benchmark="SPY", macro=None, lookback=36,
     realized = execution_prices[1:] / execution_prices[:-1] - 1
     monthly_prices = prices.loc[schedule.signal, assets]
     month_returns = monthly_prices.pct_change(fill_method=None)
+    momentum_features = monthly_prices.shift(1).div(monthly_prices.shift(12)).sub(1)
+    first_feature = 12  # The first available eleven-month momentum vector.
+    active_signals = pd.DatetimeIndex(schedule.signal.iloc[:-1])
     if macro is not None:
         if macro.index.has_duplicates:
             raise ValueError("Macro dates must be unique.")
-        macro = macro.reindex(pd.DatetimeIndex(schedule.signal))
-        if not np.isfinite(macro.to_numpy()).all():
-            raise ValueError("Macro must have a finite feature row for every signal date.")
+        # Permit a late start due to vintage coverage, but no gaps after it.
+        macro = macro.reindex(active_signals)
+        valid = np.isfinite(macro.to_numpy()).all(axis=1)
+        if not valid.any():
+            raise ValueError("No complete macro feature rows.")
+        first_feature = max(first_feature, int(np.flatnonzero(valid)[0]))
+        if not valid[first_feature:].all():
+            raise ValueError("Macro must be finite at every active signal after coverage begins.")
 
-    names = ["Equal weight", "Markowitz", "BL Momentum"]
+    price_x = momentum_features.to_numpy()
+    macro_x = np.column_stack((price_x[:-1], macro.to_numpy())) if macro is not None else None
+    names = ["Equal weight", "Markowitz", "BL Momentum", "BL Ridge Momentum"]
     if macro is not None:
-        names.append("BL Ridge")
+        names.append("BL Ridge Momentum + Macro")
     current = {name: np.zeros(len(assets)) for name in names}
     returns, turnovers, fees, weight_rows, dates, signal_rows = [], [], [], [], [], []
     rf_monthly = (1 + rf_annual) ** (1 / 12) - 1
@@ -84,8 +94,9 @@ def run_backtest(prices, assets, benchmark="SPY", macro=None, lookback=36,
         # Label j becomes known at execution[j+1], strictly before this signal.
         known = np.flatnonzero(schedule.execution.iloc[1:].to_numpy() <= signal.to_datetime64())
         history = month_returns.iloc[:i + 1].dropna().tail(lookback)
-        if len(history) < lookback or len(known) < min_train + validation_months:
-            continue  # Same warm-up even when macro is disabled.
+        training = known[known >= first_feature][-ridge_window:]
+        if len(history) < lookback or len(training) < min_train + validation_months + 1:
+            continue  # All strategies share the same warm-up and dates.
         sigma = covariance(history)
         prior = reference_prior(sigma, risk_aversion)
         q, omega = momentum_views(monthly_prices.iloc[:i + 1], prior, sigma,
@@ -96,12 +107,18 @@ def run_backtest(prices, assets, benchmark="SPY", macro=None, lookback=36,
             "Markowitz": optimal_weights(history.mean().to_numpy() - rf_monthly, sigma, risk_aversion),
             "BL Momentum": optimal_weights(mu_bl, sigma_bl, risk_aversion),
         }
-        if macro is not None:
-            training = known[-ridge_window:]
-            q, omega = ridge_views(macro.iloc[training], realized[training], macro.iloc[i],
-                                    rf_monthly, ridge_alpha, min_train, validation_months)
-            mu_bl, sigma_bl = black_litterman(prior, sigma, q, omega, tau)
-            targets["BL Ridge"] = optimal_weights(mu_bl, sigma_bl, risk_aversion)
+        # Matched models: the only difference is the extra macro columns.
+        models = {"BL Ridge Momentum": price_x}
+        if macro_x is not None:
+            models["BL Ridge Momentum + Macro"] = macro_x
+        for name, x in models.items():
+            q, omega = ridge_views(
+                x[training], realized[training], x[i], rf_monthly,
+                schedule.signal.iloc[training], schedule.execution.iloc[training + 1],
+                ridge_alpha, min_train, validation_months,
+            )
+            mu, posterior_cov = black_litterman(prior, sigma, q, omega, tau)
+            targets[name] = optimal_weights(mu, posterior_cov, risk_aversion)
 
         period_returns, period_turnovers, period_fees = {}, {}, {}
         for name, weights in targets.items():
@@ -135,3 +152,19 @@ def run_backtest(prices, assets, benchmark="SPY", macro=None, lookback=36,
             "metrics": metrics, "weights": pd.DataFrame(weight_rows).set_index(["strategy", "date"]),
             "turnover": turnover, "fees": pd.DataFrame(fees, index=returns.index),
             "timeline": pd.DataFrame(signal_rows)}
+
+
+def paired_return_difference(returns, block=12, draws=2000, seed=42):
+    """Annualized arithmetic net-return increment, conditional paired block interval."""
+    delta = (returns["BL Ridge Momentum + Macro"] - returns["BL Ridge Momentum"]).to_numpy()
+    if not 1 <= block <= len(delta):
+        raise ValueError("Block length must fit the observed period.")
+    rng = np.random.default_rng(seed)
+    n = len(delta)
+    starts = rng.integers(0, n - block + 1, size=(draws, (n + block - 1) // block))
+    indexes = (starts[..., None] + np.arange(block)).reshape(draws, -1)[:, :n]
+    samples = delta[indexes].mean(axis=1) * 12
+    low, high = np.quantile(samples, [0.025, 0.975])
+    return {"annualized_mean_difference": float(delta.mean() * 12),
+            "ci_low": float(low), "ci_high": float(high),
+            "block_months": block, "draws": draws, "seed": seed}

@@ -1,0 +1,8 @@
+{
+  "annualized_mean_difference": -0.015785222657307134,
+  "ci_low": -0.03128368709278341,
+  "ci_high": -0.004129356502346585,
+  "block_months": 12,
+  "draws": 2000,
+  "seed": 42
+}

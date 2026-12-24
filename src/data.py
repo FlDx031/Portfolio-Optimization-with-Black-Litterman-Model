@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import time
+from io import StringIO
 
 import numpy as np
 import pandas as pd
@@ -118,22 +119,69 @@ def fred_snapshot(series_id, as_of, api_key, cache_dir="data/cache"):
     return values
 
 
-def load_macro_features(signal_dates, api_key, cache_dir="data/cache"):
-    """Freeze features at each decision; never replace them with later revisions.
+def graph_snapshots(series_id, dates, cache_dir="data/cache", batch_size=12):
+    """ALFRED public graph CSV: request exact vintages, not current FRED values.
 
-    Use information available the day BEFORE the signal to avoid intraday release
-    ambiguity. Each factor uses its latest two completed observation months then
-    available. Publication lags differ across series.
+    A batch contains separate vintage columns, each with its own date window.
+    Reject a response whose headers differ from the requested dates.
     """
+    dates = [pd.Timestamp(d).strftime("%Y-%m-%d") for d in dates]
+    cache = Path(cache_dir) / "alfred_graph"
+    cache.mkdir(parents=True, exist_ok=True)
+    missing = [d for d in dates if not (cache / f"{series_id}_{d}.csv").exists()]
+    for offset in range(0, len(missing), batch_size):
+        batch = missing[offset:offset + batch_size]
+        params = dict(
+            id=",".join([series_id] * len(batch)),
+            vintage_date=",".join(batch),
+            cosd=",".join((pd.Timestamp(d) - pd.DateOffset(months=6)).strftime("%Y-%m-%d") for d in batch),
+            coed=",".join(batch),
+        )
+        response = requests.get("https://alfred.stlouisfed.org/graph/alfredgraph.csv",
+                                params=params, timeout=100)
+        response.raise_for_status()
+        frame = pd.read_csv(StringIO(response.text))
+        columns = [f"{series_id}_{d.replace('-', '')}" for d in batch]
+        if list(frame.columns) != ["observation_date", *columns]:
+            raise ValueError(f"Unexpected vintage columns for {series_id}.")
+        index = pd.DatetimeIndex(pd.to_datetime(frame["observation_date"], errors="raise"))
+        if index.has_duplicates or not index.is_monotonic_increasing:
+            raise ValueError(f"Invalid observation dates for {series_id}.")
+        for date, column in zip(batch, columns):
+            values = pd.Series(pd.to_numeric(frame[column], errors="raise").to_numpy(),
+                               index=index, name="value").dropna()
+            if values.empty or (values.index > pd.Timestamp(date)).any():
+                raise ValueError(f"Empty or future observation in {series_id} at {date}.")
+            values.to_csv(cache / f"{series_id}_{date}.csv", index_label="date")
+        print(f"{series_id}: {min(offset+batch_size, len(missing))}/{len(missing)} uncached vintages", flush=True)
+        time.sleep(1.0)
+    return {d: pd.read_csv(cache / f"{series_id}_{d}.csv", index_col=0, parse_dates=True,
+                           float_precision="round_trip")["value"] for d in dates}
+
+
+def load_macro_features(signal_dates, api_key="", cache_dir="data/cache"):
+    """Freeze features at each decision, using the day before the signal.
+
+    A missing/stale active feature is an error, not imputed. The caller excludes
+    the unused terminal signal and any dates before jointly archived coverage.
+    """
+    signals = pd.DatetimeIndex(signal_dates)
+    codes = [("GS10", "yield_change", "diff"), ("VIXCLS", "vix_change", "diff"),
+             ("CPIAUCSL", "inflation", "return"), ("INDPRO", "production_growth", "return")]
+    vintages = {}
+    if not api_key:
+        as_of_dates = signals - pd.Timedelta(days=1)
+        for code, _, _ in codes:
+            vintages[code] = graph_snapshots(code, as_of_dates, cache_dir)
     rows = []
-    for i, signal in enumerate(pd.DatetimeIndex(signal_dates)):
+    for signal in signals:
         as_of = signal - pd.Timedelta(days=1)
         features = {}
-        for code, name, change in [("GS10", "yield_change", "diff"),
-                                    ("VIXCLS", "vix_change", "diff"),
-                                    ("CPIAUCSL", "inflation", "return"),
-                                    ("INDPRO", "production_growth", "return")]:
-            vintage = fred_snapshot(code, as_of, api_key, cache_dir)
+        for code, name, change in codes:
+            vintage = (fred_snapshot(code, as_of, api_key, cache_dir) if api_key
+                       else vintages[code][as_of.strftime("%Y-%m-%d")])
+            if (vintage.index > as_of).any():
+                raise ValueError(f"Future {code} observation at {signal.date()}.")
             monthly = vintage.groupby(vintage.index.to_period("M")).last()
             monthly = monthly[monthly.index < signal.to_period("M")]
             if len(monthly) < 2 or monthly.index[-1].ordinal < signal.to_period("M").ordinal - 3:
@@ -143,9 +191,7 @@ def load_macro_features(signal_dates, api_key, cache_dir="data/cache"):
             previous, latest = monthly.iloc[-2:]
             features[name] = latest - previous if change == "diff" else latest / previous - 1
         rows.append(features)
-        if (i + 1) % 12 == 0:
-            print(f"Macro snapshots: {i + 1}/{len(signal_dates)} dates")
-    frame = pd.DataFrame(rows, index=pd.DatetimeIndex(signal_dates))
+    frame = pd.DataFrame(rows, index=signals)
     if frame.empty or not np.isfinite(frame.to_numpy()).all():
         raise ValueError("Macro features must be finite and non-empty.")
     return frame

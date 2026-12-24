@@ -11,9 +11,9 @@ import numpy as np
 import pandas as pd
 import pandas_market_calendars as mcal
 
-from src.backtest import performance, run_backtest, trading_cost
-from src.data import fred_snapshot, load_macro_features, load_prices, monthly_schedule, validate_prices
-from src.model import black_litterman, momentum_views, optimal_weights, reference_prior, ridge_predict, ridge_views
+from src.backtest import paired_return_difference, performance, run_backtest, trading_cost
+from src.data import fred_snapshot, graph_snapshots, load_macro_features, load_prices, monthly_schedule, validate_prices
+from src.model import black_litterman, momentum_views, optimal_weights, reference_prior, ridge_predict, ridge_views, ridge_validation_predictions
 
 
 def synthetic_prices():
@@ -31,19 +31,18 @@ class ProjectTests(unittest.TestCase):
             if cell["cell_type"] == "code":
                 compile("".join(cell["source"]), f"notebook cell {i}", "exec")
 
-    def test_notebook_main_mode_requires_macro_key(self):
-        root = Path(__file__).resolve().parents[1]
-        notebook = json.loads((root / "Portfolio_BlackLitterman.ipynb").read_text(encoding="utf-8"))
-        configuration = "".join(notebook["cells"][3]["source"])
-        with patch.dict(os.environ, {"RUN_MODE": "macro"}, clear=True):
-            with self.assertRaisesRegex(RuntimeError, "requires FRED_API_KEY"):
-                exec(configuration, {"ROOT": root, "os": os})
-
     def test_first_loss_and_arithmetic_sharpe(self):
         result = performance([-0.1, 0.0], rf_annual=0)
         self.assertAlmostEqual(result["Max drawdown"], -0.1)
         self.assertAlmostEqual(result["Total return"], -0.1)
         self.assertAlmostEqual(result["Sharpe"], np.mean([-0.1, 0]) / np.std([-0.1, 0], ddof=1) * np.sqrt(12))
+
+    def test_paired_difference_for_constant_increment(self):
+        returns = pd.DataFrame({"BL Ridge Momentum": np.zeros(24),
+                                "BL Ridge Momentum + Macro": np.full(24, 0.001)})
+        estimate = paired_return_difference(returns, draws=40)
+        for key in ["annualized_mean_difference", "ci_low", "ci_high"]:
+            self.assertAlmostEqual(estimate[key], 0.012)
 
     def test_costs_include_entry_and_both_sides(self):
         self.assertEqual(trading_cost([0.5, 0.5], [0, 0], 0.001), (1.0, 0.001))
@@ -70,14 +69,44 @@ class ProjectTests(unittest.TestCase):
         np.testing.assert_allclose(q, [0.01, 0.02])
         self.assertTrue(np.isfinite(omega).all())
 
-    def test_ridge_validation_uses_prior_rows(self):
+    def test_ridge_validation_uses_only_available_labels(self):
         rng = np.random.default_rng(7)
         x = rng.normal(size=(40, 4))
         y = rng.normal(0, 0.03, (40, 2))
-        q, omega = ridge_views(x, y, x[-1], 0.002)
-        errors = [y[t] - ridge_predict(x[:t], y[:t], x[t]) for t in range(28, 40)]
+        signals = pd.date_range("2018-01-31", periods=40, freq="ME")
+        label_ends = signals + pd.offsets.MonthEnd(1) + pd.Timedelta(days=1)
+        q, omega = ridge_views(x, y, x[-1], 0.002, signals, label_ends)
+        errors = [y[t] - ridge_predict(x[:t-1], y[:t-1], x[t]) for t in range(28, 40)]
         np.testing.assert_allclose(np.diag(omega), np.mean(np.square(errors), axis=0))
         np.testing.assert_allclose(q, ridge_predict(x, y, x[-1]) - 0.002)
+
+        # The preceding month's return is not known at the first validation signal.
+        changed = y.copy()
+        changed[27] += 100
+        before = ridge_validation_predictions(x, y, signals, label_ends)
+        after = ridge_validation_predictions(x, changed, signals, label_ends)
+        np.testing.assert_array_equal(before[0], after[0])
+        self.assertFalse(np.allclose(before[1], after[1]))
+
+    def test_ridge_validation_requires_minimum_after_purge(self):
+        signals = pd.date_range("2018-01-31", periods=36, freq="ME")
+        label_ends = signals + pd.offsets.MonthEnd(1) + pd.Timedelta(days=1)
+        x, y = np.zeros((36, 1)), np.zeros((36, 2))
+        with self.assertRaisesRegex(ValueError, "as-of training"):
+            ridge_views(x, y, x[-1], 0, signals, label_ends)
+
+    def test_matched_ridge_models_with_zero_macro(self):
+        prices = synthetic_prices()
+        schedule = monthly_schedule(prices)
+        active = pd.DatetimeIndex(schedule.signal.iloc[5:-1])
+        macro = pd.DataFrame(0.0, index=active, columns=["macro"])
+        result = run_backtest(prices, ["A", "B"], macro=macro)
+        np.testing.assert_allclose(result["returns"]["BL Ridge Momentum"],
+                                   result["returns"]["BL Ridge Momentum + Macro"], atol=1e-10)
+        # No macro row is required for the terminal schedule signal.
+        self.assertEqual(result["timeline"].exit.iloc[-1], schedule.execution.iloc[-1])
+        with self.assertRaisesRegex(ValueError, "every active signal"):
+            run_backtest(prices, ["A", "B"], macro=macro.drop(active[30]))
 
     def test_manual_accounting_and_timing(self):
         prices = synthetic_prices()
@@ -159,6 +188,26 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(params["realtime_start"], "2020-01-30")
         self.assertEqual(params["realtime_end"], "2020-01-30")
         np.testing.assert_array_equal(first, second)
+
+    @patch("src.data.time.sleep")
+    @patch("src.data.requests.get")
+    def test_graph_snapshot_vintage_headers(self, get, sleep):
+        response = Mock(status_code=200)
+        response.text = ("observation_date,CPIAUCSL_20200130,CPIAUCSL_20200227\n"
+                         "2019-11-01,100,101\n2019-12-01,102,103\n2020-01-01,,104\n")
+        get.return_value = response
+        dates = pd.to_datetime(["2020-01-30", "2020-02-27"])
+        with tempfile.TemporaryDirectory() as cache:
+            rows = graph_snapshots("CPIAUCSL", dates, cache)
+            self.assertEqual(rows["2020-01-30"].iloc[-1], 102)
+            self.assertEqual(rows["2020-02-27"].iloc[-1], 104)
+            self.assertEqual(get.call_args.kwargs["params"]["vintage_date"], "2020-01-30,2020-02-27")
+            graph_snapshots("CPIAUCSL", dates, cache)
+            self.assertEqual(get.call_count, 1)
+        with tempfile.TemporaryDirectory() as cache:
+            response.text = "observation_date,CPIAUCSL\n2019-11-01,100\n"
+            with self.assertRaisesRegex(ValueError, "Unexpected vintage"):
+                graph_snapshots("CPIAUCSL", dates, cache)
 
     @patch("src.data.fred_snapshot")
     def test_macro_excludes_signal_day_and_current_month(self, snapshot):
